@@ -1,11 +1,15 @@
 # SMA simulator
 
 Currently runs in perl (see /global/rrao/sma_obs_perl) but in here you can also
-find some claude attempts to convert to python. 
+find some (claude) attempts to convert to python. 
 
 ## SMA machines
 
 Sim only tested on "oddjob".
+
+## non-SMA machines
+
+See the script `build/redo1` for a script showing compilation and issues.
 
 ## External needs
 
@@ -30,11 +34,11 @@ Note that the regression was done May 13, 2026, and there appears to be some ske
 
 The python code would run as follows:
 
-      ./my_sma_obs_script.py --simulate --time  "12 21 2024 14 00" > test.run
+      ./my_sma_obs_script.py --simulate --time  "12 21 2024 04 00" > test.run
       ./timetable.py test.run      
 
-Note that the python script need HST, not UTC. This is a bug to be resolved. Another bug is
-that no pointing is done.
+Like the perl version, --time is in UTC. For pointing and the remaining differences
+vs. perl, see "Pointing fix" below.
 
 
 ### Example Scripts
@@ -87,9 +91,67 @@ Working correctly:
   - Flux calibration for Neptune (20 scans) and Uranus (20 scans) completes                           
   - Main observing loop runs cal0 -> cal1 -> targ0 with proper observe/tsys/integrate sequence        
   - Simulated clock advances correctly with each command                                              
-  - Final gain calibration fires at the end of each loop                                              
+  - Final gain calibration fires once, after the observing loop exits (as in perl)                                              
   - Exits cleanly after hitting max_loops = 200                                                       
   - Prints "Congratulations!" at the end
+
+### Pointing fix (Dec 2026)
+
+The original translation did no pointing at all. This was not due to the missing
+`lookup` tool: `pointing_check()` in sma_add.py was a stub that returned early unless
+`state.pointing_cal` was set, and nothing ever set it. Perl's `pointing()` instead asks
+`calfind` for a calibrator near the current source.
+
+Changes in sma_add.py:
+
+  - Full port of perl `pointingcheck` / `pointing` / `currenttime`:
+    - calibrator picked by `calfind -a az -e el -f fluxvalue -m minEl -M maxEl -L lst`
+      (unless `state.pointing_cal` is set)
+    - day/night cadence (`day_pointing_time`, `night_pointing_time`), a forced pointing
+      an hour after sunset, and skipping a day pointing within 30 min of that
+    - ipoint option logic (`-s` stuffing, `-R B` for -b, `-k`)
+    - re-observing the gain cal after a stuffed pointing (perl's `$stuff =~ /-s/` block,
+      now `_point_and_reobserve()`, used by the gain cal and Cal_Too_High_or_Low paths)
+    - optional `nightflux`/`nnightflux` and `timeflux`/`ntimeflux`/`timeforflux`
+      (put them in the SOURCES dict)
+    - the real-telescope path (shmValue sun position, getAntList, ipoint pipe)
+    - a simulated pointing adds a fixed 240 s, as in perl
+  - `first_loop` was a local variable whose updates were lost; it now lives in
+    `State` (perl global `$firstloop`, values 0/1/2).
+  - Final gain calibration ran at the end of every loop pass; perl runs it once,
+    after the loop exits.
+  - `state.current_source` is now the source string (perl `${$current_source}`),
+    needed for calfind.
+
+Changes in sma.py:
+
+  - The simulated clock is UTC throughout (`sim_datetime()`). Previously `lookup -t`
+    and the printed timestamps used the machine's local timezone, which is why python
+    needed "14 00" (HST) where perl used "04 00". Now both take the same `--time`.
+  - `tsys()` only prints in simulate mode, as perl's `tsys` (sma_add.pl) never goes
+    through `command()`. Previously each tsys added 11 s (~800 times per run).
+  - Sunrise/sunset come from `lookup -s sun -w -t <simulated time>` instead of "now".
+
+Verification: with perl's (broken) sun times forced, python makes the same 8 pointings
+at the same times as `my_sma_obs_script.run`, and the command timeline is identical
+up to 09:24 UT.
+
+Remaining differences vs. perl (perl quirks, not translation errors):
+
+  1. Sun times: perl uses today's date and mis-parses the newer lookup output (it has an
+     extra "elevation limit is ..." line), giving e.g. "Sunrise is -215 and sunset is 140",
+     so perl never switches to night pointing. With real sun times python does 4 pointings
+     for this test (day, then night every 3h) where perl does 8 (day, every hour).
+  2. Stale lookup time: perl's `checkEl` uses `$d/$hour/$min` that only update when
+     `LST()` is called. E.g. at 09:24 perl saw L1551_MC at 83.16 deg (above MAXEL, so it
+     observes the transcal) where python correctly sees 82.46 deg. This is likely also why
+     calfind picked a different first pointing cal (perl 3c84, python 0237+288).
+
+Other known issues:
+
+  - GRB.py stops with "source titan not found": the local `lookup` gives a CSPICE error
+    for Titan (missing Saturn-moon kernel in /ephemeris). It also fails before the fix.
+  - perl's tsys uses `tsys -a $ants`, python uses `tsys -x $ants` (not yet checked).
 
 ## External programs
 

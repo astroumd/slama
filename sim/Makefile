@@ -12,7 +12,7 @@ help: Makefile
 
 ## test1:    run the python test
 test1:
-	./my_sma_obs_script.py --simulate --time  "12 21 2024 14 00" $(DEBUG) > test1.run
+	./my_sma_obs_script.py --simulate --time  "12 21 2024 04 00" $(DEBUG) > test1.run
 	./timetable.py test1.run                                     $(DEBUG) > test1.tt
 	@echo "Compare test1 files with corresponding test0 files"
 
@@ -31,7 +31,7 @@ test2:
 time:
 	date +"%s - %c"
 
-## test3:    a few "lookup" runs (dec 2, 2026)
+## test3:    a few "lookup" runs (dec 2010)
 test3:
 	@echo "LOOKUP_SERVER=$(LOOKUP_SERVER) :  should be -S lookup (on-site) or -S localhost (off-site)"
 	@echo "Suggested invocation:   lookupd debug"
@@ -43,6 +43,20 @@ test3:
 	@echo "106.175887 -68.953323 12.577175"
 	lookup $(LOOKUP_SERVER) -t "14 Dec 2010 12:40:15" -r 267.25 -d 70.117
 	@echo "339.448933 25.808157 129.295149"
+
+## test3a:   a few "lookup" runs (dec 2026)
+test3a:
+	@echo "LOOKUP_SERVER=$(LOOKUP_SERVER) :  should be -S lookup (on-site) or -S localhost (off-site)"
+	@echo "Suggested invocation:   lookupd debug"
+	lookup $(LOOKUP_SERVER) -t "14 Dec 2026 12:40:15" -s sun
+	@echo "102.409070 -56.496294 0.000000"
+	lookup $(LOOKUP_SERVER) -t "14 Dec 2026 12:40:15" -s moon
+	@echo "278.322185 -64.361493 59.101668"
+	lookup $(LOOKUP_SERVER) -t "14 Dec 2026 12:40:15" -s mars
+	@echo "95.187830 49.487767 106.153647"
+	lookup $(LOOKUP_SERVER) -t "14 Dec 2026 12:40:15" -r 267.25 -d 70.117
+	@echo "339.535922 25.881450 129.312029"
+
 
 
 ## test4:    a few "calfind" runs

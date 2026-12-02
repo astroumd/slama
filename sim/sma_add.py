@@ -30,6 +30,7 @@ from sma import (
     print_pid,
     run_command,
     script_copy,
+    sim_datetime,
     tsys,
     write_file,
 )
@@ -69,7 +70,7 @@ def obs_loop(loop_items: List[str], sources: dict, state: State) -> None:
     nloop      = 0
     init       = False
     obs_targ   = 0
-    first_loop = False
+    state.first_loop = 0
     messed     = False            # True when a leading cal was prepended
 
     # Collect unique calibrator names for future-cal checking
@@ -108,7 +109,7 @@ def obs_loop(loop_items: List[str], sources: dict, state: State) -> None:
                 i = state.partial_obs_loop
                 print(f"Starting with source number {i + 1} in the loop.")
                 partial_loop_check = False
-                first_loop = True
+                state.first_loop = 1
 
             if _check_lst(state):
                 exit_code = -1 if nloop <= 1 else 1
@@ -163,15 +164,16 @@ def obs_loop(loop_items: List[str], sources: dict, state: State) -> None:
             # --------------------------------------------------------- gain cal
             elif item.startswith("c") and exit_code != 1:
                 exit_code = _observe_gain_cal(
-                    item, obs_list, sources, state, nloop, first_loop, i)
+                    item, obs_list, sources, state, nloop, i)
                 if exit_code == 1:
                     break
 
             i += 1
 
-        # -------------------------------------------------------- final gain cal
-        if exit_code != -1 or obs_targ >= 1:
-            _final_gain_cal(obs_list, sources, state, nloop, i)
+    # ------------------------------------------------------------ final gain cal
+    # (once, after the loop has exited -- as in Perl's ObsLoop)
+    if exit_code != -1 or obs_targ >= 1:
+        _final_gain_cal(obs_list, sources, state, nloop, i)
 
     state.loop_counter += 1
     print("##########################\n"
@@ -203,7 +205,7 @@ def do_flux(flux_var: str, nflux_var: str, sources: dict, state: State) -> None:
         else:
             print(f"\n---- Observing {flux_var}. ----\n")
             run_command("radecoff -r 0 -d 0", state)
-            state.current_source = flux_var
+            state.current_source = flux_name
             if not n_flux:
                 print(f"The current source ({flux_name}) does not have any scans scheduled.")
 
@@ -251,7 +253,7 @@ def do_pass(bpass_var: str, nbpass_var: str, sources: dict, state: State) -> Non
         else:
             print(f"\n----  Observing {bpass_var}. ----\n")
             run_command("radecoff -r 0 -d 0", state)
-            state.current_source = bpass_var
+            state.current_source = bpass_name
             if not n_bpass:
                 print(f"The current source ({bpass_name}) does not have any scans scheduled.")
 
@@ -273,7 +275,7 @@ def do_pass(bpass_var: str, nbpass_var: str, sources: dict, state: State) -> Non
                 if not state.opt_pointing:
                     if total_scans == 10:
                         state.last_pointing = 0
-                    pointing_check(state)
+                    pointing_check(state, sources=sources)
 
     state.loop_counter += 1
 
@@ -299,35 +301,249 @@ def observe_transcal(state: State) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Pointing
+# Pointing  (port of sma_add.pl: pointingcheck / pointing / currenttime)
 # ---------------------------------------------------------------------------
 
-def pointing_check(state: State, cal: str = "") -> None:
-    """Perform a pointing if the interval since the last one has elapsed."""
-    if state.debug:
-        print(f"PJT pointing_check {cal}")
-    now = state.unix_time if state.simulate_mode else time_mod.time()
-    interval = (state.night_pointing_time if state.night_pointing
-                else state.day_pointing_time)
+def current_time(state: State) -> float:
+    """Perl currenttime(): simulated clock, or wall clock when observing."""
+    return state.unix_time if state.simulate_mode else time_mod.time()
 
-    if (now - state.last_pointing) < interval:
+
+def _hhmm(dt: datetime) -> int:
+    return dt.hour * 100 + dt.minute
+
+
+def pointing_check(state: State, cal: str = "", sources: Optional[dict] = None) -> None:
+    """
+    Decide whether it is time for a pointing, and do it.
+
+    Day cadence is state.day_pointing_time, night cadence state.night_pointing_time.
+    The first time it is night (an hour after sunset) a pointing is forced.
+    After a pointing that stuffed offsets, state.stuff_pointing is True and
+    the caller is expected to re-observe its calibrator (see _point_and_reobserve).
+    """
+    cal = cal or state.pointing_cal
+    if state.debug:
+        print(f"PJT pointing_check cal={cal!r} last={state.last_pointing} now={current_time(state)}")
+    sources = sources or {}
+
+    if state.simulate_mode:
+        now_dt = sim_datetime(state.unix_time)
+        cain = _hhmm(now_dt)                                        # now, HHMM (UTC)
+        # 30 minutes from now (Perl does not wrap past 24h, so neither do we)
+        h, m = (now_dt.hour, now_dt.minute + 30) if now_dt.minute < 30 \
+            else (now_dt.hour + 1, now_dt.minute - 30)
+        leah = h * 100 + m
+        sunset  = int(state.sunset or 0)
+        sunrise = int(state.sunrise or 0)
+
+        def is_night(t: int) -> bool:
+            return sunset < t < sunrise
+
+        if is_night(cain) and not state.night_pointing:
+            state.night = True
+            pointing(state, cal)
+            print("Night pointed")
+            state.night_pointing = True
+            _special_flux(state, sources, "nightflux", "nnightflux")
+        elif is_night(cain):
+            state.night = True
+            if state.last_pointing + state.night_pointing_time < current_time(state):
+                pointing(state, cal)
+                print("Finished a pointing at night")
+        else:
+            if state.last_pointing + state.day_pointing_time < current_time(state):
+                if is_night(leah):
+                    print("An hour after sunset will be in the next 30 minutes, skipping pointing.")
+                    print(f"The current time is {cain:04d}. 30 minutes from now will be {leah:04d}, "
+                          f"and hour from sunset is {state.sunset}.")
+                    state.night_pointing = False
+                else:
+                    state.night = False
+                    state.night_pointing = False
+                    pointing(state, cal)
+                    print("Finished a pointing during the day")
+    else:
+        ant = str(state.sma[0]) if state.sma else "1"
+
+        def shm(var: str) -> float:
+            out = subprocess.run(["shmValue", "-a", ant, var],
+                                 capture_output=True, text=True).stdout.strip()
+            try:
+                return float(out)
+            except ValueError:
+                return 0.0
+
+        sun_el = shm("RM_SUN_EL_DEG_F")
+        sun_az = shm("RM_SUN_AZ_DEG_F")
+        if sun_az < 180 and sun_el > 5:
+            state.night = False
+        elif sun_az > 180 and sun_el > -15:
+            state.night = False
+        else:
+            state.night = True
+
+        if state.night and not state.night_pointing:
+            pointing(state, cal)
+            print("Night pointed")
+            state.night_pointing = True
+            _special_flux(state, sources, "nightflux", "nnightflux")
+        elif (state.night and state.night_pointing
+              and state.last_pointing + state.night_pointing_time < current_time(state)):
+            pointing(state, cal)
+            print("Finished a pointing at night")
+        elif not state.night and state.last_pointing + state.day_pointing_time < current_time(state):
+            state.night_pointing = False
+            pointing(state, cal)
+            print("Finished a pointing during the day")
+        else:
+            print("it wasn't time for pointing")
+
+    # timed flux: sources["timeflux"], ["ntimeflux"], ["timeforflux"] (LST hours)
+    # Perl always evaluates LST() here (which prints it), so do the same.
+    lst = get_lst(state)
+    time_for_flux = float(sources.get("timeforflux") or 0)
+    if state.time_flux_counter == 0 and time_for_flux and time_for_flux < lst:
+        _special_flux(state, sources, "timeflux", "ntimeflux")
+        state.stuff_pointing = True
+        state.time_flux_counter = 1
+
+
+def _special_flux(state: State, sources: dict, var: str, nvar: str) -> None:
+    """Out-of-band flux observation (Perl $nightflux / $timeflux)."""
+    if not sources.get(var):
+        return
+    state.special_flux = True
+    do_flux(var, nvar, sources, state)
+    print("\nBack to the loop\n")
+    state.special_flux = False
+
+
+def _find_pointing_cal(state: State) -> str:
+    """Ask calfind for a pointing calibrator near the current source."""
+    el  = check_elevation(state.current_source, state)
+    az  = state.source_az
+    lst = get_lst(state)
+    calfind = "./calfind" if state.this_machine == "oldulua" else "calfind"
+    cmd = [calfind, "-a", f"{az}", "-e", f"{el}", "-f", f"{state.flux_value}",
+           "-m", f"{state.min_pointing_el}", "-M", f"{state.max_pointing_el}",
+           "-L", f"{lst}"]
+    if state.debug:
+        print("PJT", " ".join(cmd))
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        print("calfind binary not found, cannot select a pointing calibrator.")
+        return ""
+    words = out.split()
+    return words[0] if words else ""
+
+
+def _stuff_decision(state: State) -> bool:
+    """Should the pointing offsets be stuffed (ipoint -s)?  Mirrors Perl's $stuff logic."""
+    verbose = state.simulate_mode
+    stuff = False
+    if state.night and not state.night_pointing:
+        stuff = True
+        if verbose:
+            print("Stuffing the offsets for a pointing that is hour after sunset.")
+    elif not state.night_pointing and not state.opt_day:
+        stuff = True
+        if verbose:
+            print("Stuffing the offsets due to it being day and the option not being set.")
+    elif state.night_pointing and state.opt_night:
+        stuff = True
+        if verbose:
+            print("Stuffing the offsets due to it being night and the option being set.")
+    if state.first_loop == 1:
+        stuff = True
+        if verbose:
+            print("Stuffing the offsets due to it being the start of a new science loop.")
+        state.first_loop = 2
+    return stuff
+
+
+def pointing(state: State, cal: str = "") -> None:
+    """Perform a pointing (ipoint) on cal, or on a calibrator chosen by calfind."""
+    target = cal or _find_pointing_cal(state)
+    if not target:
+        print("No pointing calibrator could be found, skipping the pointing.")
         return
 
-    source = cal or state.pointing_cal
-    if not source:
-        state.stuff_pointing = ""
-        return                       # <-- always hits this, since nothing ever sets pointing_cal or passes cal
+    rxb    = "-R B" if state.opt_b else ""
+    scalar = "-k" if state.opt_k else ""
 
-    print("Performing automatic pointing...")
-    ipoint_opts = state.ipoint or "-i 10 -r 3 -8 -c 2.5 -w -n -Q"
-    if state.opt_b:
-        ipoint_opts += " -B"
-    if state.opt_k:
-        ipoint_opts += " -k"
-    run_command(f"point -s {source} {ipoint_opts}", state)
-    state.last_pointing = now
-    # Signal to caller that a pointing was done (Perl used $stuff)
-    state._pointing_done_source = source
+    print(f"\n---- Atempting to point on {target} ----\n")
+    if state.simulate_mode:
+        state.unix_time += 240            # Perl: fixed 240 s for a simulated pointing
+        if state.full_polarization:
+            print("Rotating the waveplates to L")
+        el = check_elevation(target, state)
+        if state.min_pointing_el < el < state.max_pointing_el:
+            print(f"The source is high enough at {el}")
+        else:
+            print(f"The source isn't high enough at {el}")
+        if not state.ipoint:
+            state.ipoint = "-i 10 -r 2 -8 -c 2.5 -w -n -Q"
+        stuff = _stuff_decision(state)
+        if stuff:
+            state.stuff_pointing = True
+        print("integrate -t 5")
+        tsys(state)
+        print(f"The ipoint options are: {state.ipoint} {'-s' if stuff else ''} {rxb} {scalar}")
+        print(f"integrate -t {state.inttime}")
+        state.last_pointing = current_time(state)
+        return
+
+    el = check_elevation(target, state)
+    if not (state.min_pointing_el < el < state.max_pointing_el):
+        print(f"\nIt was time for a pointing, but the source {target} isn't observable. "
+              "It's probably a good idea to stop and point on something else.\n")
+        return
+
+    print(f"night is {state.night}, nightpointing is {state.night_pointing}")
+    if not state.ipoint:
+        state.ipoint = "-i 10 -r 3 -8 -c 2.5 -w -n -Q"
+    stuff = _stuff_decision(state)
+    if stuff:
+        state.stuff_pointing = True
+    opts = " ".join(x for x in (state.ipoint, "-s" if stuff else "", rxb, scalar) if x)
+    print(f"The ipoint options are: {opts}")
+    if state.full_polarization:
+        run_command("rotateWaveplate -s L", state)
+        print("Rotating the waveplates to L")
+    print(f"Observing {target} ")
+    subprocess.run(f"observe -s {target}", shell=True)
+    print("Changing the integration time to 5 seconds and doing a tsys")
+    run_command("integrate -t 5", state)
+    tsys(state)
+    print("Starting the ipoint:")
+    proc = subprocess.Popen(f"ipoint {opts}", shell=True, stdout=subprocess.PIPE, text=True)
+    for line in proc.stdout:
+        print(line, end="")
+    proc.wait()
+    print(f"Changing the integration time back to {state.inttime}")
+    run_command(f"integrate -t {state.inttime}", state)
+    state.last_pointing = current_time(state)
+
+
+def _point_and_reobserve(source: str, nscans, nloop: int, sources: dict, state: State) -> None:
+    """
+    After a gain cal: maybe point, and if the offsets were stuffed re-observe the cal.
+    (The repeated block in Perl's ObsLoop and Cal_Too_High_or_Low.)
+    """
+    if state.opt_pointing:
+        return
+    if nloop == 1 and state.first_loop == 0:
+        state.first_loop = 1
+        state.last_pointing = 0
+    state.current_source = source
+    pointing_check(state, sources=sources)
+    if state.stuff_pointing:
+        run_command(f"observe -s {source} -t gain -R 0 -D 0", state)
+        tsys(state)
+        run_command(f"integrate -s {nscans} -t {state.inttime} -w", state)
+        state.stuff_pointing = False
 
 
 # ---------------------------------------------------------------------------
@@ -381,7 +597,7 @@ def _check_gain_el(obs_list, sources, state) -> bool:
     return True
 
 
-def _cal_too_high_or_low(obs_list, sources, state, nloop, first_loop) -> bool:
+def _cal_too_high_or_low(obs_list, sources, state, nloop) -> bool:
     """Search for any available gain cal; observe it if found. Return True if one was found."""
     print("---- Source elevation limit. ----\n"
           "---- Searching for an available calibrator.. ----")
@@ -400,10 +616,7 @@ def _cal_too_high_or_low(obs_list, sources, state, nloop, first_loop) -> bool:
             tsys(state)
             run_command(f"integrate -s {sources[name_key]} -t {state.inttime} -w", state)
             state.last_source = sources[var]
-            if not state.opt_pointing:
-                if nloop == 1 and not first_loop:
-                    state.last_pointing = 0
-                pointing_check(state)
+            _point_and_reobserve(sources[var], sources[name_key], nloop, sources, state)
             return True
     return False
 
@@ -473,7 +686,7 @@ def _cal_lookup(cal_name: str, extra_seconds: float, state: State) -> bool:
     else:
         future = time_mod.time() + extra_seconds
 
-    dt = datetime.fromtimestamp(future)
+    dt = sim_datetime(future) if state.simulate_mode else datetime.utcfromtimestamp(future)
     t_str = f"-t \"{dt.day} {_MONTHS[dt.month - 1]} {dt.year} {dt.hour}:{dt.minute:02d}:{dt.second:02d}\""
     cmd = f"lookup -s {cal_name} {t_str}"
     result = subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
@@ -563,7 +776,7 @@ def _observe_target(item, obs_list, sources, state, cals, nloop, obs_len, i, obs
     return 0, obs_targ
 
 
-def _observe_gain_cal(item, obs_list, sources, state, nloop, first_loop, i):
+def _observe_gain_cal(item, obs_list, sources, state, nloop, i):
     """Handle a calibrator-type entry in the obs loop. Returns exit_code."""
     print(f"\n---- Observing Gain Calibrator (Loop = {nloop}) ----")
     var    = _select_source_var(item, sources, state)
@@ -571,12 +784,12 @@ def _observe_gain_cal(item, obs_list, sources, state, nloop, first_loop, i):
     int_time_key = f"n{var}"
 
     if targel < state.MINEL_GAIN:
-        if not _cal_too_high_or_low(obs_list, sources, state, nloop, first_loop):
+        if not _cal_too_high_or_low(obs_list, sources, state, nloop):
             print(f"None of the calibrators are above {state.MINEL_GAIN} degrees")
             return 1
 
     elif targel > state.MAXEL_GAIN:
-        if not _cal_too_high_or_low(obs_list, sources, state, nloop, first_loop):
+        if not _cal_too_high_or_low(obs_list, sources, state, nloop):
             print("None of the calibrators are available. Trying transcal.")
             while check_elevation(sources.get("cal0", ""), state) > state.MAXEL_GAIN:
                 get_lst(state)
@@ -596,19 +809,7 @@ def _observe_gain_cal(item, obs_list, sources, state, nloop, first_loop, i):
         run_command(f"integrate -s {sources[int_time_key]} -t {state.inttime} -w", state)
         state.last_source = sources[var]
 
-        if not state.opt_pointing:
-            if nloop == 1 and not first_loop:
-                first_loop = True
-                state.last_pointing = 0
-            state._pre_pointing_source = sources[var]
-            state._pre_pointing_time   = sources.get(int_time_key, "")
-            pointing_check(state)
-            # Re-observe if a pointing was just performed
-            if getattr(state, "_pointing_done_source", ""):
-                run_command(f"observe -s {sources[var]} -t gain -R 0 -D 0", state)
-                tsys(state)
-                run_command(f"integrate -s {sources[int_time_key]} -t {state.inttime} -w", state)
-                state._pointing_done_source = ""
+        _point_and_reobserve(sources[var], sources.get(int_time_key, ""), nloop, sources, state)
 
     return 0
 

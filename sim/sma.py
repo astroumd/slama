@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -54,6 +54,10 @@ class State:
     min_pointing_el: float = 25.0
     pointing_cal: str = ""
     ipoint: str = ""
+    night: bool = False                # sun is down (as decided by pointing_check)
+    first_loop: int = 0                # Perl $firstloop: 0=new loop, 1=point+stuff pending, 2=done
+    stuff_pointing: bool = False       # Perl $stuff =~ /-s/: re-observe cal after a pointing
+    time_flux_counter: int = 0         # Perl $timefluxcounter
 
     # loops / restart
     max_loops: int = 200
@@ -114,6 +118,8 @@ class State:
     myname: str = ""
     sunrise: str = ""
     sunset: str = ""
+    debug: bool = False
+    full_polarization: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -290,9 +296,13 @@ def _find_last_pointing(state: State) -> None:
 
 def _compute_sun_times(state: State) -> None:
     lookup_bin = "./lookup" if state.this_machine == "oldulua" else "lookup"
+    cmd = [lookup_bin, "-s", "sun", "-w"]
+    if state.simulate_mode and state.given_utc:
+        # Perl used the real "now" here, which gives wrong sun times for a
+        # simulated date; use the simulated (UTC) time instead.
+        cmd += ["-t", _format_lookup_time(state)]
     try:
-        sun = subprocess.run([lookup_bin, "-s", "sun", "-w"],
-                             capture_output=True, text=True).stdout
+        sun = subprocess.run(cmd, capture_output=True, text=True).stdout
     except FileNotFoundError:
         print("lookup binary not found, skipping sun time calculation.")
         return
@@ -348,7 +358,7 @@ def _compute_sun_times(state: State) -> None:
     state.sunset = str(int(state.sunset) + 100)
     print(f"Sunset is now {state.sunset}")
 
-    now = datetime.now()
+    now = sim_datetime(state.unix_time) if state.simulate_mode else datetime.now()
     sunset_unix = now.replace(hour=(set_h + 1) % 24, minute=set_m,
                               second=0, microsecond=0).timestamp()
     if sunset_unix <= state.last_pointing:
@@ -509,10 +519,12 @@ def run_command(cmd: str, state: State) -> None:
 
 
 def tsys(state: State) -> None:
-    if state.ants:
-        run_command(f"tsys -x {state.ants}", state)
+    """Port of sma_add.pl's tsys: in simulate mode it only prints (no clock advance)."""
+    cmd = f"tsys -x {state.ants}" if state.ants else "tsys"
+    if state.simulate_mode:
+        print(cmd)
     else:
-        run_command("tsys", state)
+        run_command(cmd, state)
 
 
 def get_lst(state: State, verbose: bool = True) -> float:
@@ -616,15 +628,24 @@ def _simulate_time(cmd: str, state: State) -> None:
                     pass
         state.unix_time += state.point_delay * repeats
 
-    prev_dt = datetime.fromtimestamp(state.prev_unix_time)
-    curr_dt = datetime.fromtimestamp(state.unix_time)
+    prev_dt = sim_datetime(state.prev_unix_time)
+    curr_dt = sim_datetime(state.unix_time)
     print(f"\t{prev_dt:%m/%d/%Y %H:%M:%S} --> {curr_dt:%m/%d/%Y %H:%M:%S}  ---- {cmd}")
+
+
+def sim_datetime(t: float) -> datetime:
+    """Simulated unix time -> UTC datetime (naive).
+
+    The simulated clock is always UTC (--time is UTC, simulate_lst() and lookup -t
+    treat it as UTC), so never convert it with the machine's local timezone.
+    """
+    return datetime.fromtimestamp(t, timezone.utc).replace(tzinfo=None)
 
 
 def _format_lookup_time(state: State) -> str:
     months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    dt = datetime.fromtimestamp(state.unix_time) if state.given_utc else datetime.now()
+    dt = sim_datetime(state.unix_time) if state.given_utc else datetime.utcnow()
     return f"{dt.day} {months[dt.month - 1]} {dt.year} {dt.hour}:{dt.minute:02d}"
 
 
