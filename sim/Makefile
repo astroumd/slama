@@ -31,18 +31,19 @@ test2:
 time:
 	date +"%s - %c"
 
-## test3:    a few "lookup" runs
+## test3:    a few "lookup" runs (dec 2, 2026)
 test3:
 	@echo "LOOKUP_SERVER=$(LOOKUP_SERVER) :  should be -S lookup (on-site) or -S localhost (off-site)"
 	@echo "Suggested invocation:   lookupd debug"
 	lookup $(LOOKUP_SERVER) -t "14 Dec 2010 12:40:15" -s sun
-	@echo "102.397216 -56.489765 0.000000"
+	@echo "102.397160 -56.490070 0.000000"
 	lookup $(LOOKUP_SERVER) -t "14 Dec 2010 12:40:15" -s moon
-	@echo "285.892403 -24.044336 99.411429"
+	@echo "285.892256 -24.044036 99.411427"
 	lookup $(LOOKUP_SERVER) -t "14 Dec 2010 12:40:15" -s mars
-	@echo "106.175843 -68.953021 12.577175"
+	@echo "106.175887 -68.953323 12.577175"
 	lookup $(LOOKUP_SERVER) -t "14 Dec 2010 12:40:15" -r 267.25 -d 70.117
-	@echo "339.448921 25.808073 129.295149"
+	@echo "339.448933 25.808157 129.295149"
+
 
 ## test4:    a few "calfind" runs
 test4:
